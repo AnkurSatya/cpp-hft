@@ -1,0 +1,6 @@
+.git
+build*/
+results/
+*.out
+scratchpad.txt
+*_plan.md
