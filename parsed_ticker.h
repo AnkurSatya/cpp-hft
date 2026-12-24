@@ -72,7 +72,7 @@ std::optional<T> parse_numeric(std::string_view sv) {
 
 
 // "NASDAQ:AAPL:20261111:CALL:252500"
-struct ParsedOptionTicker {
+struct alignas(32) ParsedOptionTicker {
     Exchange exchange;
     std::array<char,8> symbol {}; // Fixed width, padded with '\0'
     int32_t expiry;

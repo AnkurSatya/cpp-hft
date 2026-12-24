@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 project(cpp-hft CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -17,5 +17,5 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(benchmark)
 
-add_executable(cpp-hft bench.cpp)
+add_executable(cpp-hft benchmarks/bench.cpp)
 target_link_libraries(cpp-hft PRIVATE benchmark::benchmark)
