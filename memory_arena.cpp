@@ -36,6 +36,7 @@ template<typename T>
 class Arena {
     private:
         const size_t capacity;
+        const size_t max_num_objects;
         byte* free_head;
         static constexpr auto align = align_val_t{alignof(T)};
         struct AlignedDelete {
@@ -61,25 +62,10 @@ class Arena {
     public:
         Arena(size_t num_objects):
         capacity {num_objects * sizeof(T)},
+            max_num_objects {num_objects},
             arena{static_cast<byte*>(::operator new[](capacity, align))}
         {
-            free_head = arena.get();
-
-            for (size_t i {0}; i < num_objects; ++i) {
-                byte* current_slot = free_head + (i * sizeof(T));
-
-                byte* next_slot {nullptr};
-                if (current_slot + sizeof(T) < free_head + capacity) {
-                    next_slot = current_slot + sizeof(T);
-                }
-
-                // Store the address of the next slot as value in the current slot.
-                memcpy(current_slot, &next_slot, sizeof(byte*));
-
-                void* stored_ptr {nullptr};
-                memcpy(&stored_ptr, current_slot, sizeof(stored_ptr));
-                cout << format("idx: {}, own address: {}, address stored: {}\n", i, static_cast<void*>(current_slot), stored_ptr);
-            }
+            reset();
         }
 
         expected<T*, errc> allocate(const T& parsed_ticker){
@@ -100,24 +86,48 @@ class Arena {
             byte* slot = reinterpret_cast<byte*>(parsed_ticker);
             cout << format("Parsed ticker address to be deallocated: {}\n", static_cast<void*>(slot));
 
-            if (slot < arena.get() || slot > arena.get() + capacity ) {
+            // Check if the parsed ticker is within the boundaries of arena.
+            if (slot < arena.get() || slot + sizeof(T) > arena.get() + capacity ) {
                 return unexpected(errc::bad_address);
             }
 
-            byte* next_free_slot {nullptr};
-            if (free_head != nullptr) {
-                // Store the address of current free head as next free slot.
-                next_free_slot = free_head;
-                // memcpy(next_free_slot, &free_head, sizeof(byte*));
+            // Check if the parsed ticker start at the aligned boundary.
+            if ((slot - arena.get()) % sizeof(T) != 0) {
+                return unexpected(errc::invalid_argument);
             }
-            cout << format("Next free slot: {}\n", static_cast<void*>(next_free_slot));
+            cout << format("Next free slot: {}\n", static_cast<void*>(free_head));
 
-            memcpy(slot, &next_free_slot, sizeof(byte*));
+            memcpy(slot, &free_head, sizeof(byte*));
             free_head = slot;
             return {};
         }
 
-        void reset() noexcept { free_head = arena.get(); };
+        // Returns every slot to the pool by rebuilding the free list from scratch:
+        // each slot stores the address of the next slot, the last one stores nullptr.
+        // A plain "free_head = arena.get()" is not enough, because allocated slots have
+        // their link overwritten by object data and freed slots are linked in free order.
+        //
+        // Warning: any pointer previously returned by allocate() becomes dangling after
+        // this call. Its slot is back on the free list and will be handed out again.
+        void reset() {
+            free_head = arena.get();
+
+            for (size_t i {0}; i < max_num_objects; ++i) {
+                byte* current_slot = free_head + (i * sizeof(T));
+
+                byte* next_slot {nullptr};
+                if (current_slot + sizeof(T) < free_head + capacity) {
+                    next_slot = current_slot + sizeof(T);
+                }
+
+                // Store the address of the next slot as value in the current slot.
+                memcpy(current_slot, &next_slot, sizeof(byte*));
+
+                void* stored_ptr {nullptr};
+                memcpy(&stored_ptr, current_slot, sizeof(stored_ptr));
+                cout << format("idx: {}, own address: {}, address stored: {}\n", i, static_cast<void*>(current_slot), stored_ptr);
+            }
+        };
 };
 
 
@@ -157,7 +167,10 @@ int main() {
     }
 
     // Allocate all tickers again
-    array<ParsedOptionTicker*, kNumTickers> r_slots = add_tickers(raw_tickers, arena);
+    array<ParsedOptionTicker*, kNumTickers> _ = add_tickers(raw_tickers, arena);
+
+    cout << "Resetting the pool ..." << endl;
+    arena.reset();
 
     return 0;
 }
