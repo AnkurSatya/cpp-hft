@@ -25,7 +25,7 @@ inline std::optional<Exchange> parse_exchange(std::string_view sv) {
     return std::nullopt;
 }
 
-inline constexpr std::string_view to_string(Exchange e){
+constexpr std::string_view to_string(Exchange e){
     switch (e) {
         case Exchange::NASDAQ: return "NASDAQ";
         case Exchange::NYSE: return "NYSE";
@@ -45,7 +45,7 @@ inline std::optional<Right> parse_right(std::string_view sv) {
     return std::nullopt;
 }
 
-inline constexpr std::string_view to_string(Right r){
+constexpr std::string_view to_string(Right r){
     switch (r) {
         case Right::CALL: return "CALL";
         case Right::PUT: return "PUT";

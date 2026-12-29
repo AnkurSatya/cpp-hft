@@ -7,8 +7,13 @@
 #include <expected>
 #include <new>
 #include <system_error>
+#include <string>
+#include <ranges>
 
 using namespace std;
+
+// Global compile-time constant
+constexpr std::size_t kNumTickers = 3;
 
 // Fixed-type bump arena: one pre-allocated buffer holding objects of type T back to back.
 //
@@ -42,38 +47,121 @@ class Arena {
         };
         unique_ptr<byte[], AlignedDelete> arena;
 
+        byte* get_next_slot() {
+            byte* current_free_head = free_head;
+
+            // Set the free head to the address stored to the next free slot at
+            // the current free head.
+            if (free_head != nullptr) {
+                memcpy(&free_head, current_free_head, sizeof(byte*));
+            }
+            return current_free_head;
+        }
+
     public:
         Arena(size_t num_objects):
         capacity {num_objects * sizeof(T)},
             arena{static_cast<byte*>(::operator new[](capacity, align))}
         {
             free_head = arena.get();
+
+            for (size_t i {0}; i < num_objects; ++i) {
+                byte* current_slot = free_head + (i * sizeof(T));
+
+                byte* next_slot {nullptr};
+                if (current_slot + sizeof(T) < free_head + capacity) {
+                    next_slot = current_slot + sizeof(T);
+                }
+
+                // Store the address of the next slot as value in the current slot.
+                memcpy(current_slot, &next_slot, sizeof(byte*));
+
+                void* stored_ptr {nullptr};
+                memcpy(&stored_ptr, current_slot, sizeof(stored_ptr));
+                cout << format("idx: {}, own address: {}, address stored: {}\n", i, static_cast<void*>(current_slot), stored_ptr);
+            }
         }
 
         expected<T*, errc> allocate(const T& parsed_ticker){
-            byte* slot = free_head;
             size_t allocate_object_size = sizeof(parsed_ticker);
-            if (slot + allocate_object_size > arena.get() + capacity ) {
+            byte* free_slot = get_next_slot();
+
+            cout << format("Free slot: {}\n", static_cast<void*>(free_slot));
+
+            if ( (free_slot == nullptr)  || (free_slot + allocate_object_size > arena.get() + capacity )) {
                 return unexpected(errc::not_enough_memory);
             }
 
-            memcpy(free_head, &parsed_ticker, allocate_object_size);
-            free_head += allocate_object_size;
-            return reinterpret_cast<T*>(slot);
+            memcpy(free_slot, &parsed_ticker, allocate_object_size);
+            return reinterpret_cast<T*>(free_slot);
         };
-        void deallocate(){};
+
+        expected<void, errc> deallocate(T* const parsed_ticker) {
+            byte* slot = reinterpret_cast<byte*>(parsed_ticker);
+            cout << format("Parsed ticker address to be deallocated: {}\n", static_cast<void*>(slot));
+
+            if (slot < arena.get() || slot > arena.get() + capacity ) {
+                return unexpected(errc::bad_address);
+            }
+
+            byte* next_free_slot {nullptr};
+            if (free_head != nullptr) {
+                // Store the address of current free head as next free slot.
+                next_free_slot = free_head;
+                // memcpy(next_free_slot, &free_head, sizeof(byte*));
+            }
+            cout << format("Next free slot: {}\n", static_cast<void*>(next_free_slot));
+
+            memcpy(slot, &next_free_slot, sizeof(byte*));
+            free_head = slot;
+            return {};
+        }
+
+        void reset() noexcept { free_head = arena.get(); };
 };
 
-int main() {
-    size_t num_objects {10};
-    Arena<ParsedOptionTicker> arena {num_objects};
 
-    ParsedOptionTicker parsed_option_ticker {"NASDAQ:AAPL:20261111:CALL:252500"};
-    expected<ParsedOptionTicker*, errc> res = arena.allocate(parsed_option_ticker);
-    if (!res) {
-        cout << make_error_code(res.error()).message() << endl;
-        return 1;
+array<ParsedOptionTicker*, kNumTickers> add_tickers(const array<string, kNumTickers>& raw_tickers, Arena<ParsedOptionTicker>& arena) {
+    array<ParsedOptionTicker*, kNumTickers> slots {};
+
+    for (auto [idx, raw_ticker]: std::views::enumerate(raw_tickers)) {
+        ParsedOptionTicker parsed_ticker {raw_ticker};
+        expected<ParsedOptionTicker*, errc> res = arena.allocate(parsed_ticker);
+        if (!res) {
+            cout << format("Failed to allocate ticker: {}\n :{}", raw_ticker, make_error_code(res.error()).message() );
+            slots[idx] = nullptr;
+            continue;
+        }
+        res.value()->print();
+        slots[idx] = res.value();
+        cout << endl;
     }
-    res.value()->print();
+    return slots;
+}
+
+int main() {
+    Arena<ParsedOptionTicker> arena {kNumTickers};
+
+    array<string, kNumTickers> raw_tickers {"NASDAQ:AAPL:20261111:CALL:252500", "CBOE:AAPL:20261226:PUT:456300", "NYSE:GGL:20261226:PUT:989876"};
+
+    // Allocate all tickers
+    array<ParsedOptionTicker*, kNumTickers> slots = add_tickers(raw_tickers, arena);
+
+    // Deallocate all tickers
+    for (auto slot: slots) {
+        auto dealloc_res = arena.deallocate(slot);
+        if (!dealloc_res) {
+            cout << format("Failed to deallocate ticker: {}\n", make_error_code(dealloc_res.error()).message());
+            continue;
+        }
+    }
+
+    // Allocate all tickers again
+    array<ParsedOptionTicker*, kNumTickers> r_slots = add_tickers(raw_tickers, arena);
+
     return 0;
 }
+
+
+// ToDo:
+// 1. No way for the caller to know if ParsedOptionTicker construction failed. Fix it.
