@@ -17,5 +17,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(benchmark)
 
-add_executable(cpp-hft benchmarks/bench.cpp)
+# add_executable(cpp-hft benchmarks/bench.cpp)
+add_executable(cpp-hft benchmarks/bench_object_pool.cpp)
+target_include_directories(cpp-hft PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(cpp-hft PRIVATE benchmark::benchmark)
