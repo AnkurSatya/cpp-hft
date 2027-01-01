@@ -65,13 +65,17 @@
 //
 // Further improvements:
 // 1. Use emplace() to store ticker directly into the pool instead of creating it first and then memcyping.
+// 2. Compare the intrusive free-list to an implementation based on std::pmr::unsynchronized_pool_resource
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <sys/types.h>
 #include <vector>
 #include <benchmark/benchmark.h>
@@ -81,21 +85,54 @@
 #include <optional>
 #include <fstream>
 #include <iostream>
+#include <filesystem>
 #include "object_pool.h"
 #include "parsed_ticker.h"
 
 using namespace std;
 
-enum class BenchmarkTemplate: uint8_t {
-    Malloc,
-    ObjectPool,
+constexpr string_view kDataFilepath{"benchmarks/data/tickers_1024.txt"};
+
+struct MallocAllocator {
+    explicit MallocAllocator(size_t capacity) {}
+    ParsedOptionTicker* allocate(const ParsedOptionTicker* t) {
+        return new ParsedOptionTicker(*t);
+    }
+    void deallocate(ParsedOptionTicker* t);
+    // Does not do anything, exists to match the corresponding reset() declaration in PoolAllocator
+    void reset_all(const vector<ParsedOptionTicker*> &v) {
+        for (auto* p: v) {
+            delete(p);
+        }
+    };
 };
 
-expected<vector<ParsedOptionTicker>, errc> generate_parsed_tickers_data(const string& path) {
-    ifstream data_file {path};
+struct PoolAllocator {
+    ObjectPool<ParsedOptionTicker> pool;
+
+    explicit PoolAllocator(size_t capacity):
+        pool {ObjectPool<ParsedOptionTicker>(capacity)}
+    {}
+    ParsedOptionTicker* allocate(const ParsedOptionTicker* t) {
+        auto allocate_result = pool.allocate(t);
+        if (!allocate_result){
+            cerr << format("Failed to allocate ticker :{} \n", make_error_code(allocate_result.error()).message());
+            exit(1);
+        }
+        return allocate_result.value();
+    };
+    void deallocate(ParsedOptionTicker* t);
+    void reset_all(const vector<ParsedOptionTicker*>& v) {
+        pool.reset();
+    }
+
+};
+
+expected<vector<ParsedOptionTicker>, errc> generate_parsed_tickers_data() {
+    ifstream data_file {filesystem::path(kDataFilepath)};
     if (!data_file) {
         std::error_code ec {errno, std::generic_category()};
-        std::cerr << std::format("Error opening tickers file {}: {}\n", path, ec.message());
+        std::cerr << std::format("Error opening tickers file {}: {}\n", kDataFilepath, ec.message());
         return std::unexpected(std::errc::io_error);
     }
 
@@ -107,51 +144,72 @@ expected<vector<ParsedOptionTicker>, errc> generate_parsed_tickers_data(const st
     return data;
 }
 
-// static void BM_allocate(benchmark::State& state, size_t num_bytes, optional<int32_t> seed = nullopt) {
-//     // Setup outside of 'for (auto _ : state)' is not benchmarked.
-//     vector<int32_t> data (bytes_to_num_elements<int32_t>(num_bytes), 1);
 
-//     if (seed){
-//         vector<size_t> indices(data.size());
-//         iota(indices.begin(), indices.end(), 0);
-//         std::mt19937_64 rng(seed.value());
-//         shuffle(indices.begin(), indices.end(), rng);
+template<typename Alloc>
+static void BM_allocate(benchmark::State& state, size_t num_objects, optional<int32_t> seed = nullopt) {
+    // Setup outside of 'for (auto _ : state)' is not benchmarked.
+    auto parsed_tickers_result = generate_parsed_tickers_data();
+    if (!parsed_tickers_result) {
+        cerr << format("Failed to generate parsed tickers data: {}\n", make_error_code(parsed_tickers_result.error()).message());
+        return;
+    }
 
-//         for (auto _ : state){
-//             int32_t total = sum_vector_random_access(data, indices);
-//             benchmark::DoNotOptimize(total);
-//             benchmark::ClobberMemory();
-//         }
-//     }
-//     else{
-//         for (auto _ : state){
-//             int32_t total = sum_vector_inorder_access(data);
-//             benchmark::DoNotOptimize(total);
-//             benchmark::ClobberMemory();
-//         }
-//     }
+    vector<ParsedOptionTicker>& data {parsed_tickers_result.value()};
+    if(num_objects < data.size()) {
+        cerr << format("Max num of objects that can be stored: {} should be greater than the size of data: {}\n", num_objects, data.size());
+        exit(1);
+    }
 
-//     // Could be different from num_bytes because if num_bytes is not a multiple of sizeof(T), then
-//     // the vector 'data' size would not be num_bytes.
-//     const size_t bytes_per_iter = data.size() * sizeof(int32_t);
-//     const size_t total_bytes = static_cast<size_t>(state.iterations()) * bytes_per_iter ;// Sum of data across all iterations
-//     state.SetBytesProcessed(static_cast<ssize_t>(total_bytes));
+    cout << format("Pool size: {}, data size: {}\n", num_objects, data.size());
 
-//     // Explicit byte counters printed in the output
-//     state.counters["Bytes/iter"] = static_cast<double>(bytes_per_iter);
-//     state.counters["TotalBytes"] = total_bytes;
-// }
+    Alloc allocator {num_objects};
+
+    // warm up the cache
+    for (int32_t warm_up_it = 0; warm_up_it < 5; ++warm_up_it) {
+        vector<ParsedOptionTicker*> live_orders (num_objects);
+        for (size_t i = 0; i < num_objects; ++i) {
+            ParsedOptionTicker& obj = data[i%data.size()];
+            live_orders[i] = allocator.allocate(&obj);
+        }
+        allocator.reset_all(live_orders);
+    }
+
+    for (auto _: state) {
+        vector<ParsedOptionTicker*> live_orders (num_objects); // Initialises every element with default ptr value: nullptr
+        vector<uint64_t> latencies (num_objects, 0);
+        // free the alloted slots during previous run
+        allocator.reset_all(live_orders);
+        for (size_t i = 0; i < num_objects; ++i) {
+            ParsedOptionTicker& obj = data[i%data.size()];
+            // ToDo: add chrono-timer (macOS) / rdtsc (linux)
+            live_orders[i] = allocator.allocate(&obj);
+            benchmark::DoNotOptimize(live_orders[i]);
+        }
+    }
+
+    // Could be different from num_bytes because if num_bytes is not a multiple of sizeof(T), then
+    // the vector 'data' size would not be num_bytes.
+    // const size_t bytes_per_iter = data.size() * sizeof(int32_t);
+    // const size_t total_bytes = static_cast<size_t>(state.iterations()) * bytes_per_iter ;// Sum of data across all iterations
+    // state.SetBytesProcessed(static_cast<ssize_t>(total_bytes));
+
+    // Explicit byte counters printed in the output
+    // state.counters["Bytes/iter"] = static_cast<double>(bytes_per_iter);
+    // state.counters["TotalBytes"] = total_bytes;
+}
 
 // static void BM_deallocate(benchmark::State& state, optional<int32_t> seed = nullopt) {}
 // static void BM_churn(benchmark::State& state, optional<int32_t> seed = nullopt) {}
 
+BENCHMARK_CAPTURE(BM_allocate<PoolAllocator>, pool_allocator, 1024); // Number of elements must be > the size of
+BENCHMARK_CAPTURE(BM_allocate<MallocAllocator>, malloc_allocator, 1024); // Number of elements must be > the size of
+BENCHMARK_MAIN();
 
-int main() {
-    string path {"benchmarks/data/tickers_1024.txt"};
-    auto data = generate_parsed_tickers_data(path);
-    if (!data) {
-        make_error_code(data.error()).message();
-        return 1;
-    }
-    return 0;
-}
+// int main() {
+//     auto data = generate_parsed_tickers_data();
+//     if (!data) {
+//         make_error_code(data.error()).message();
+//         return 1;
+//     }
+//     return 0;
+// }
