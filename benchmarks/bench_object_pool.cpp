@@ -86,12 +86,14 @@
 #include <fstream>
 #include <iostream>
 #include <filesystem>
+#include <chrono>
 #include "object_pool.h"
 #include "parsed_ticker.h"
 
 using namespace std;
 
 constexpr string_view kDataFilepath{"benchmarks/data/tickers_1024.txt"};
+constexpr size_t kSamples = 1 << 23;
 
 struct MallocAllocator {
     explicit MallocAllocator(size_t capacity) {}
@@ -99,7 +101,6 @@ struct MallocAllocator {
         return new ParsedOptionTicker(*t);
     }
     void deallocate(ParsedOptionTicker* t);
-    // Does not do anything, exists to match the corresponding reset() declaration in PoolAllocator
     void reset_all(const vector<ParsedOptionTicker*> &v) {
         for (auto* p: v) {
             delete(p);
@@ -119,7 +120,7 @@ struct PoolAllocator {
             cerr << format("Failed to allocate ticker :{} \n", make_error_code(allocate_result.error()).message());
             exit(1);
         }
-        return allocate_result.value();
+        return *allocate_result;
     };
     void deallocate(ParsedOptionTicker* t);
     void reset_all(const vector<ParsedOptionTicker*>& v) {
@@ -145,8 +146,15 @@ expected<vector<ParsedOptionTicker>, errc> generate_parsed_tickers_data() {
 }
 
 
+// Single place to swap the clock later (e.g. to __rdtsc() on x86 Linux).
+inline uint64_t now_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 template<typename Alloc>
-static void BM_allocate(benchmark::State& state, size_t num_objects, optional<int32_t> seed = nullopt) {
+static void BM_allocate(benchmark::State& state) {
     // Setup outside of 'for (auto _ : state)' is not benchmarked.
     auto parsed_tickers_result = generate_parsed_tickers_data();
     if (!parsed_tickers_result) {
@@ -154,62 +162,89 @@ static void BM_allocate(benchmark::State& state, size_t num_objects, optional<in
         return;
     }
 
+    size_t num_objects = state.range(0);
+    size_t num_batches = kSamples/num_objects;
+    size_t true_total_samples = num_objects * num_batches;
+
     vector<ParsedOptionTicker>& data {parsed_tickers_result.value()};
     if(num_objects < data.size()) {
-        cerr << format("Max num of objects that can be stored: {} should be greater than the size of data: {}\n", num_objects, data.size());
+        cerr << format("Num of objects that can be stored: {} should be greater than the size of data: {}\n", num_objects, data.size());
         exit(1);
     }
 
-    cout << format("Pool size: {}, data size: {}\n", num_objects, data.size());
+    if (num_objects > kSamples) {
+        cerr << format("Num of objects that can be stored: {} should be less than the total number of samples: {}\n", num_objects, kSamples);
+        exit(1);
+    }
 
     Alloc allocator {num_objects};
 
+    vector<ParsedOptionTicker*> live_orders (num_objects); // Initialises every element with default ptr value: nullptr
+
     // warm up the cache
     for (int32_t warm_up_it = 0; warm_up_it < 5; ++warm_up_it) {
-        vector<ParsedOptionTicker*> live_orders (num_objects);
         for (size_t i = 0; i < num_objects; ++i) {
             ParsedOptionTicker& obj = data[i%data.size()];
             live_orders[i] = allocator.allocate(&obj);
         }
         allocator.reset_all(live_orders);
     }
+
+    vector<uint64_t> latencies (true_total_samples, 0);
 
     for (auto _: state) {
-        vector<ParsedOptionTicker*> live_orders (num_objects); // Initialises every element with default ptr value: nullptr
-        vector<uint64_t> latencies (num_objects, 0);
-        // free the alloted slots during previous run
-        allocator.reset_all(live_orders);
-        for (size_t i = 0; i < num_objects; ++i) {
-            ParsedOptionTicker& obj = data[i%data.size()];
-            // ToDo: add chrono-timer (macOS) / rdtsc (linux)
-            live_orders[i] = allocator.allocate(&obj);
-            benchmark::DoNotOptimize(live_orders[i]);
+        for (size_t batch_i = 0; batch_i < num_batches; ++batch_i) {
+            for (size_t obj_i = 0; obj_i < num_objects; ++obj_i) {
+                ParsedOptionTicker& obj = data[obj_i%data.size()];
+
+                const uint64_t t0 = now_ns();
+                ParsedOptionTicker* p = allocator.allocate(&obj);
+                const uint64_t t1 = now_ns();
+
+                live_orders[obj_i] = p;
+                benchmark::DoNotOptimize(live_orders[obj_i]);
+                latencies[(batch_i*num_objects) + obj_i] = t1-t0;
+            }
+            // free the alloted slots during this batch run
+            allocator.reset_all(live_orders);
         }
     }
 
-    // Could be different from num_bytes because if num_bytes is not a multiple of sizeof(T), then
-    // the vector 'data' size would not be num_bytes.
-    // const size_t bytes_per_iter = data.size() * sizeof(int32_t);
-    // const size_t total_bytes = static_cast<size_t>(state.iterations()) * bytes_per_iter ;// Sum of data across all iterations
-    // state.SetBytesProcessed(static_cast<ssize_t>(total_bytes));
+    //----Converting latency data into percentiles----
 
-    // Explicit byte counters printed in the output
-    // state.counters["Bytes/iter"] = static_cast<double>(bytes_per_iter);
-    // state.counters["TotalBytes"] = total_bytes;
+    // Cost of the timer itself: time an empty region many times.
+    constexpr size_t kFloorSamples = 1 << 16;
+    vector<uint64_t> floor_samples(kFloorSamples);
+    for (size_t i = 0; i < kFloorSamples; ++i) {
+        const uint64_t t0 = now_ns();
+        const uint64_t t1 = now_ns();
+        floor_samples[i] = t1 - t0;
+    }
+
+    // Value at percentile p (0..1), using rank = ceil(p * n) - 1.
+    auto percentile = [](vector<uint64_t>& v, double p) -> uint64_t {
+        const size_t rank = static_cast<size_t>(std::ceil(p * v.size())) - 1;
+        std::nth_element(v.begin(), v.begin() + rank, v.end());
+        return v[rank];
+    };
+
+    state.counters["timer_floor_p50_ns"] = static_cast<double>(percentile(floor_samples, 0.50));
+    state.counters["p50_ns"]   = static_cast<double>(percentile(latencies, 0.50));
+    state.counters["p99_ns"]   = static_cast<double>(percentile(latencies, 0.99));
+    state.counters["p99.9_ns"] = static_cast<double>(percentile(latencies, 0.999));
+    state.counters["max_ns"]   = static_cast<double>(*std::max_element(latencies.begin(), latencies.end()));
+    state.counters["samples"]  = static_cast<double>(latencies.size());
 }
 
 // static void BM_deallocate(benchmark::State& state, optional<int32_t> seed = nullopt) {}
 // static void BM_churn(benchmark::State& state, optional<int32_t> seed = nullopt) {}
 
-BENCHMARK_CAPTURE(BM_allocate<PoolAllocator>, pool_allocator, 1024); // Number of elements must be > the size of
-BENCHMARK_CAPTURE(BM_allocate<MallocAllocator>, malloc_allocator, 1024); // Number of elements must be > the size of
+BENCHMARK_TEMPLATE(BM_allocate, PoolAllocator)->Iterations(1)->Arg(1<<10)->Arg(1<<16)->Arg(1<<20);
+BENCHMARK_TEMPLATE(BM_allocate, MallocAllocator)->Iterations(1)->Arg(1<<10)->Arg(1<<16)->Arg(1<<20);
 BENCHMARK_MAIN();
 
-// int main() {
-//     auto data = generate_parsed_tickers_data();
-//     if (!data) {
-//         make_error_code(data.error()).message();
-//         return 1;
-//     }
-//     return 0;
-// }
+// BENCHMARK_CAPTURE(BM_allocate<PoolAllocator>, pool_allocator, 1<<16)->Iterations(1);
+// BENCHMARK_CAPTURE(BM_allocate<PoolAllocator>, pool_allocator, 1<<20)->Iterations(1);
+// BENCHMARK_CAPTURE(BM_allocate<MallocAllocator>, malloc_allocator, 1<<10)->Iterations(1);
+// BENCHMARK_CAPTURE(BM_allocate<MallocAllocator>, malloc_allocator, 1<<16)->Iterations(1);
+// BENCHMARK_CAPTURE(BM_allocate<MallocAllocator>, malloc_allocator, 1<<20)->Iterations(1);
