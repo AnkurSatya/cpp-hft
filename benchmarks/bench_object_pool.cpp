@@ -73,22 +73,22 @@
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
-#include <numeric>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
 #include <vector>
 #include <benchmark/benchmark.h>
 #include <cstdint>
-#include <numeric>
-#include <random>
-#include <optional>
 #include <fstream>
 #include <iostream>
 #include <filesystem>
-#include <chrono>
 #include "object_pool.h"
 #include "parsed_ticker.h"
+
+#include <chrono>
+# if defined (__x86_64__) || defined(_M_X64)
+#include <x86intrin.h>
+#endif
 
 using namespace std;
 
@@ -145,13 +145,46 @@ expected<vector<ParsedOptionTicker>, errc> generate_parsed_tickers_data() {
     return data;
 }
 
-
-// Single place to swap the clock later (e.g. to __rdtsc() on x86 Linux).
-inline uint64_t now_ns() {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
+#if defined(__x86_64__) || defined(_M_X64)
+// Read the TSC before the timed code: lfence waits for earlier instructions,
+// the second lfence keeps the timed code from starting before the read.
+inline uint64_t timer_start() {
+    _mm_lfence();
+    const uint64_t t = __rdtsc();
+    _mm_lfence();
+    return t;
 }
+// Read the TSC after the timed code: rdtscp waits until all earlier
+// instructions have executed; lfence keeps later code from starting early.
+inline uint64_t timer_stop() {
+    unsigned int aux;
+    const uint64_t t = __rdtscp(&aux);
+    _mm_lfence();
+    return t;
+}
+
+// Convert tsc to nanoseconds
+inline double tsc_ticks_per_ns() {
+    using namespace std::chrono;
+    const auto c0 = steady_clock::now();
+    const uint64_t t0 = __rdtsc();
+    while (steady_clock::now() - c0 < milliseconds(200)) {}   // spin ~200 ms
+    const auto c1 = steady_clock::now();
+    const uint64_t t1 = __rdtsc();
+    return static_cast<double>(t1 - t0) / duration_cast<nanoseconds>(c1 - c0).count();
+}
+
+#else
+inline uint64_t timer_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+inline uint64_t timer_start() { return timer_now_ns(); }
+inline uint64_t timer_stop()  { return timer_now_ns(); }
+
+inline double tsc_ticks_per_ns() {return 1.0; }
+#endif
+
 
 template<typename Alloc>
 static void BM_allocate(benchmark::State& state) {
@@ -178,7 +211,7 @@ static void BM_allocate(benchmark::State& state) {
     }
 
     Alloc allocator {num_objects};
-
+    const double ticks_per_ns = tsc_ticks_per_ns();
     vector<ParsedOptionTicker*> live_orders (num_objects); // Initialises every element with default ptr value: nullptr
 
     // warm up the cache
@@ -197,9 +230,9 @@ static void BM_allocate(benchmark::State& state) {
             for (size_t obj_i = 0; obj_i < num_objects; ++obj_i) {
                 ParsedOptionTicker& obj = data[obj_i%data.size()];
 
-                const uint64_t t0 = now_ns();
+                const uint64_t t0 = timer_start();
                 ParsedOptionTicker* p = allocator.allocate(&obj);
-                const uint64_t t1 = now_ns();
+                const uint64_t t1 = timer_stop();
 
                 live_orders[obj_i] = p;
                 benchmark::DoNotOptimize(live_orders[obj_i]);
@@ -216,8 +249,8 @@ static void BM_allocate(benchmark::State& state) {
     constexpr size_t kFloorSamples = 1 << 16;
     vector<uint64_t> floor_samples(kFloorSamples);
     for (size_t i = 0; i < kFloorSamples; ++i) {
-        const uint64_t t0 = now_ns();
-        const uint64_t t1 = now_ns();
+        const uint64_t t0 = timer_start();
+        const uint64_t t1 = timer_stop();
         floor_samples[i] = t1 - t0;
     }
 
@@ -228,11 +261,12 @@ static void BM_allocate(benchmark::State& state) {
         return v[rank];
     };
 
-    state.counters["timer_floor_p50_ns"] = static_cast<double>(percentile(floor_samples, 0.50));
-    state.counters["p50_ns"]   = static_cast<double>(percentile(latencies, 0.50));
-    state.counters["p99_ns"]   = static_cast<double>(percentile(latencies, 0.99));
-    state.counters["p99.9_ns"] = static_cast<double>(percentile(latencies, 0.999));
-    state.counters["max_ns"]   = static_cast<double>(*std::max_element(latencies.begin(), latencies.end()));
+    state.counters["timer_floor_p50_ns"] = static_cast<double>(percentile(floor_samples, 0.50)) / ticks_per_ns;
+    state.counters["p50_ns"]   = static_cast<double>(percentile(latencies, 0.50)) / ticks_per_ns;
+    state.counters["p99_ns"]   = static_cast<double>(percentile(latencies, 0.99)) / ticks_per_ns;
+    state.counters["p99.9_ns"] = static_cast<double>(percentile(latencies, 0.999)) / ticks_per_ns;
+    state.counters["max_ns"]   = static_cast<double>(*std::max_element(latencies.begin(), latencies.end())) / ticks_per_ns;
+    state.counters["tsc_ticks_per_ns"] = ticks_per_ns;
     state.counters["samples"]  = static_cast<double>(latencies.size());
 }
 
